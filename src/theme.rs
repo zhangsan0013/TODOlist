@@ -7,28 +7,6 @@ use windows_sys::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, ReleaseDC, LOGPIXE
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::WindowsAndMessaging::AdjustWindowRectEx;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ThemeKind {
-    Light,
-    Dark,
-}
-
-impl ThemeKind {
-    pub fn toggled(self) -> Self {
-        match self {
-            ThemeKind::Light => ThemeKind::Dark,
-            ThemeKind::Dark => ThemeKind::Light,
-        }
-    }
-
-    pub fn palette(self) -> Theme {
-        match self {
-            ThemeKind::Light => LIGHT_THEME,
-            ThemeKind::Dark => DARK_THEME,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
     pub is_dark: bool,

@@ -43,7 +43,7 @@ impl Layout {
         self.sidebar != 0
     }
 
-    fn px(&self, n: i32) -> i32 {
+    pub(super) fn px(&self, n: i32) -> i32 {
         (n * self.dpi + 48) / 96
     }
 

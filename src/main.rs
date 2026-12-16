@@ -3,6 +3,7 @@
 mod app;
 mod canvas;
 mod list;
+mod settings;
 mod store;
 mod theme;
 

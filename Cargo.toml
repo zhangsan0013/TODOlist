@@ -1,6 +1,6 @@
 [package]
 name = "todolist"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "TODOList for Windows"
 
@@ -11,6 +11,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",

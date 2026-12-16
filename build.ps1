@@ -26,16 +26,26 @@ try {
     & $rc /nologo /fo $resource assets\TODOList.rc
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    foreach ($target in 'x86_64-pc-windows-msvc', 'i686-pc-windows-msvc') {
+    $metadata = cargo metadata --format-version 1 --no-deps
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $version = ($metadata | ConvertFrom-Json).packages[0].version
+    $output = Join-Path $PSScriptRoot "dist\$version"
+    New-Item -ItemType Directory -Force -Path $output | Out-Null
+
+    $targets = [ordered]@{
+        x64 = 'x86_64-pc-windows-msvc'
+        x86 = 'i686-pc-windows-msvc'
+    }
+    foreach ($arch in $targets.Keys) {
+        $target = $targets[$arch]
         cargo rustc --release --target $target -- -C "link-arg=$resource"
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & .\installer\build-msi.ps1 -Arch $arch -Exe "target\$target\release\todolist.exe" -Version $version -Output $output
     }
-
-    New-Item -ItemType Directory -Force -Path dist | Out-Null
-    Copy-Item target/x86_64-pc-windows-msvc/release/todolist.exe dist/TODOList-x64.exe -Force
-    Copy-Item target/i686-pc-windows-msvc/release/todolist.exe dist/TODOList-x86.exe -Force
-
-    Get-ChildItem dist/TODOList-*.exe | Select-Object Name, Length
+    foreach ($arch in $targets.Keys) {
+        Copy-Item -LiteralPath "target\$($targets[$arch])\release\todolist.exe" -Destination "$output\TODOList-$arch.exe" -Force
+    }
+    Get-ChildItem -LiteralPath $output | Select-Object Name, Length
 }
 finally {
     Pop-Location

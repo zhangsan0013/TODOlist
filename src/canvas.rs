@@ -48,18 +48,29 @@ pub struct Canvas {
     bitmap: HBITMAP,
     old_bitmap: HGDIOBJ,
     pixels: *mut u32,
-    width: i32,
-    height: i32,
+    bounds: RECT,
+    stride: usize,
     gdi_dirty: bool,
 }
 
 impl Canvas {
-    pub unsafe fn new(reference_dc: HDC, width: i32, height: i32) -> Option<Self> {
-        if width <= 0 || height <= 0 {
+    pub unsafe fn new(reference_dc: HDC, bounds: RECT) -> Option<Self> {
+        if bounds.left < 0
+            || bounds.top < 0
+            || bounds.left >= bounds.right
+            || bounds.top >= bounds.bottom
+        {
             return None;
         }
+        let width = bounds.right - bounds.left;
+        let height = bounds.bottom - bounds.top;
         let dc = CreateCompatibleDC(reference_dc);
         if dc.is_null() {
+            return None;
+        }
+        // GDI 和软件绘制都使用客户区坐标，位图的首像素对应脏矩形左上角。
+        if SetViewportOrgEx(dc, -bounds.left, -bounds.top, null_mut()) == 0 {
+            DeleteDC(dc);
             return None;
         }
         let mut info: BITMAPINFO = zeroed();
@@ -80,13 +91,18 @@ impl Canvas {
             return None;
         }
         let old_bitmap = SelectObject(dc, bitmap);
+        if old_bitmap.is_null() {
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            return None;
+        }
         Some(Self {
             dc,
             bitmap,
             old_bitmap,
             pixels: bits as *mut u32,
-            width,
-            height,
+            bounds,
+            stride: width as usize,
             gdi_dirty: false,
         })
     }
@@ -96,57 +112,75 @@ impl Canvas {
         self.dc
     }
 
-    pub fn width(&self) -> i32 {
-        self.width
+    fn clip(&self, mut rect: RECT) -> Option<RECT> {
+        rect.left = rect.left.max(self.bounds.left);
+        rect.top = rect.top.max(self.bounds.top);
+        rect.right = rect.right.min(self.bounds.right);
+        rect.bottom = rect.bottom.min(self.bounds.bottom);
+        (rect.left < rect.right && rect.top < rect.bottom).then_some(rect)
     }
 
-    pub fn height(&self) -> i32 {
-        self.height
-    }
-
-    #[inline]
-    fn ensure_cpu_sync(&mut self) {
+    // 只裁剪遍历范围，渐变和抗锯齿仍基于原始图形计算。
+    fn begin_pixels(&mut self, rect: RECT) -> Option<RECT> {
+        let clip = self.clip(rect)?;
         if self.gdi_dirty {
             unsafe {
                 GdiFlush();
             }
             self.gdi_dirty = false;
         }
+        Some(clip)
+    }
+
+    fn begin_aa(&mut self, left: f32, top: f32, right: f32, bottom: f32) -> Option<RECT> {
+        self.begin_pixels(RECT {
+            left: left.floor() as i32,
+            top: top.floor() as i32,
+            right: right.ceil() as i32,
+            bottom: bottom.ceil() as i32,
+        })
+    }
+
+    #[inline]
+    fn pixel_index(&self, x: i32, y: i32) -> usize {
+        debug_assert!((self.bounds.left..self.bounds.right).contains(&x));
+        debug_assert!((self.bounds.top..self.bounds.bottom).contains(&y));
+        (y - self.bounds.top) as usize * self.stride + (x - self.bounds.left) as usize
+    }
+
+    fn fill_row(&mut self, y: i32, left: i32, right: i32, pixel: u32) {
+        debug_assert!(left < right && right <= self.bounds.right);
+        let start = self.pixel_index(left, y);
+        unsafe {
+            std::slice::from_raw_parts_mut(self.pixels.add(start), (right - left) as usize)
+                .fill(pixel);
+        }
     }
 
     pub unsafe fn present_to(&self, target_dc: HDC) {
+        let b = self.bounds;
         BitBlt(
             target_dc,
-            0,
-            0,
-            self.width,
-            self.height,
+            b.left,
+            b.top,
+            b.right - b.left,
+            b.bottom - b.top,
             self.dc,
-            0,
-            0,
+            b.left,
+            b.top,
             SRCCOPY,
         );
     }
 
     pub fn fill_vertical_gradient(&mut self, rect: RECT, top: Color, bottom: Color) {
-        self.ensure_cpu_sync();
-        let x0 = rect.left.max(0);
-        let y0 = rect.top.max(0);
-        let x1 = rect.right.min(self.width);
-        let y1 = rect.bottom.min(self.height);
-        if x0 >= x1 || y0 >= y1 {
+        let Some(clip) = self.begin_pixels(rect) else {
             return;
-        }
+        };
         let span = (rect.bottom - rect.top).max(1) as f32;
-        let stride = self.width as usize;
-        let pixels =
-            unsafe { std::slice::from_raw_parts_mut(self.pixels, stride * self.height as usize) };
-        for y in y0..y1 {
+        for y in clip.top..clip.bottom {
             let t = (y - rect.top) as f32 / span;
             let pixel = top.lerp(bottom, t).bgra_opaque();
-            let row =
-                &mut pixels[y as usize * stride + x0 as usize..y as usize * stride + x1 as usize];
-            row.fill(pixel);
+            self.fill_row(y, clip.left, clip.right, pixel);
         }
     }
 
@@ -155,7 +189,7 @@ impl Canvas {
         if alpha <= 0.002 {
             return;
         }
-        let idx = y as usize * self.width as usize + x as usize;
+        let idx = self.pixel_index(x, y);
         unsafe {
             let dst = *self.pixels.add(idx);
             if alpha >= 0.998 {
@@ -178,28 +212,17 @@ impl Canvas {
         if alpha <= 0.002 {
             return;
         }
-        self.ensure_cpu_sync();
-        let x0 = rect.left.max(0);
-        let y0 = rect.top.max(0);
-        let x1 = rect.right.min(self.width);
-        let y1 = rect.bottom.min(self.height);
-        if x0 >= x1 || y0 >= y1 {
+        let Some(clip) = self.begin_pixels(rect) else {
             return;
-        }
+        };
         if alpha >= 0.998 {
             let pixel = color.bgra_opaque();
-            let stride = self.width as usize;
-            let pixels = unsafe {
-                std::slice::from_raw_parts_mut(self.pixels, stride * self.height as usize)
-            };
-            for y in y0..y1 {
-                let row = &mut pixels
-                    [y as usize * stride + x0 as usize..y as usize * stride + x1 as usize];
-                row.fill(pixel);
+            for y in clip.top..clip.bottom {
+                self.fill_row(y, clip.left, clip.right, pixel);
             }
         } else {
-            for y in y0..y1 {
-                for x in x0..x1 {
+            for y in clip.top..clip.bottom {
+                for x in clip.left..clip.right {
                     self.blend_pixel_unchecked(x, y, color, alpha);
                 }
             }
@@ -232,7 +255,6 @@ impl Canvas {
         if max_alpha <= 0.002 || blur <= 0.5 {
             return;
         }
-        self.ensure_cpu_sync();
         let w = (rect.right - rect.left) as f32;
         let h = (rect.bottom - rect.top) as f32;
         if w <= 0.0 || h <= 0.0 {
@@ -245,13 +267,14 @@ impl Canvas {
         let r = radius.min(hx).min(hy).max(0.0);
 
         let pad = (blur * 1.35).ceil() as i32;
-        let x0 = (rect.left - pad).max(0);
-        let y0 = ((rect.top as f32 + offset_y).floor() as i32 - pad).max(0);
-        let x1 = (rect.right + pad).min(self.width);
-        let y1 = ((rect.bottom as f32 + offset_y).ceil() as i32 + pad).min(self.height);
-        if x0 >= x1 || y0 >= y1 {
+        let shadow = RECT {
+            top: (rect.top as f32 + offset_y).floor() as i32,
+            bottom: (rect.bottom as f32 + offset_y).ceil() as i32,
+            ..rect
+        };
+        let Some(clip) = self.begin_pixels(padded(shadow, pad)) else {
             return;
-        }
+        };
 
         // Skip pixels completely hidden inside the opaque card interior (inset by radius)
         let inner_x0 = rect.left + radius.ceil() as i32;
@@ -260,10 +283,10 @@ impl Canvas {
         let inner_y1 = rect.bottom - radius.ceil() as i32;
 
         let inv_blur = 1.0 / blur;
-        for y in y0..y1 {
+        for y in clip.top..clip.bottom {
             let py = y as f32 + 0.5 - cy;
             let row_inside_y = y >= inner_y0 && y < inner_y1;
-            for x in x0..x1 {
+            for x in clip.left..clip.right {
                 if row_inside_y && x >= inner_x0 && x < inner_x1 {
                     continue;
                 }
@@ -291,7 +314,6 @@ impl Canvas {
         fill: Option<(Color, f32)>,
         border: Option<(Color, f32, f32)>,
     ) {
-        self.ensure_cpu_sync();
         let w = (rect.right - rect.left) as f32;
         let h = (rect.bottom - rect.top) as f32;
         if w <= 0.0 || h <= 0.0 {
@@ -303,34 +325,24 @@ impl Canvas {
         let hy = h * 0.5;
         let r = radius.min(hx).min(hy).max(0.0);
 
-        let x0 = (rect.left - 1).max(0);
-        let y0 = (rect.top - 1).max(0);
-        let x1 = (rect.right + 1).min(self.width);
-        let y1 = (rect.bottom + 1).min(self.height);
-        if x0 >= x1 || y0 >= y1 {
+        let Some(clip) = self.begin_pixels(padded(rect, 1)) else {
             return;
-        }
+        };
 
         let border_w = border.map(|(_, _, bw)| bw).unwrap_or(0.0);
         // Fast path interior bounds where SDF is strictly <= -(border_w + 1.5)
         let inset_x = (r.max(border_w) + 2.0).ceil() as i32;
         let inset_y = (r.max(border_w) + 2.0).ceil() as i32;
-        let fast_x0 = (rect.left + inset_x).clamp(x0, x1);
-        let fast_x1 = (rect.right - inset_x).clamp(x0, x1);
-        let fast_y0 = (rect.top + inset_y).clamp(y0, y1);
-        let fast_y1 = (rect.bottom - inset_y).clamp(y0, y1);
+        let fast_x0 = (rect.left + inset_x).clamp(clip.left, clip.right);
+        let fast_x1 = (rect.right - inset_x).clamp(clip.left, clip.right);
+        let fast_y0 = (rect.top + inset_y).clamp(clip.top, clip.bottom);
+        let fast_y1 = (rect.bottom - inset_y).clamp(clip.top, clip.bottom);
 
         if let Some((fill_color, fill_alpha)) = fill {
             if fast_x0 < fast_x1 && fast_y0 < fast_y1 && fill_alpha >= 0.998 {
                 let pixel = fill_color.bgra_opaque();
-                let stride = self.width as usize;
-                let pixels = unsafe {
-                    std::slice::from_raw_parts_mut(self.pixels, stride * self.height as usize)
-                };
                 for y in fast_y0..fast_y1 {
-                    let row = &mut pixels[y as usize * stride + fast_x0 as usize
-                        ..y as usize * stride + fast_x1 as usize];
-                    row.fill(pixel);
+                    self.fill_row(y, fast_x0, fast_x1, pixel);
                 }
             }
         }
@@ -338,10 +350,10 @@ impl Canvas {
         let has_fast_fill =
             fill.is_some_and(|(_, a)| a >= 0.998) && fast_x0 < fast_x1 && fast_y0 < fast_y1;
 
-        for y in y0..y1 {
+        for y in clip.top..clip.bottom {
             let py = y as f32 + 0.5 - cy;
             let in_fast_y = has_fast_fill && y >= fast_y0 && y < fast_y1;
-            for x in x0..x1 {
+            for x in clip.left..clip.right {
                 if in_fast_y && x >= fast_x0 && x < fast_x1 {
                     continue;
                 }
@@ -387,7 +399,6 @@ impl Canvas {
         left_color: Color,
         right_color: Color,
     ) {
-        self.ensure_cpu_sync();
         let w = (rect.right - rect.left) as f32;
         let h = (rect.bottom - rect.top) as f32;
         if w <= 0.0 || h <= 0.0 {
@@ -399,18 +410,14 @@ impl Canvas {
         let hy = h * 0.5;
         let r = radius.min(hx).min(hy).max(0.0);
 
-        let x0 = (rect.left - 1).max(0);
-        let y0 = (rect.top - 1).max(0);
-        let x1 = (rect.right + 1).min(self.width);
-        let y1 = (rect.bottom + 1).min(self.height);
-        if x0 >= x1 || y0 >= y1 {
+        let Some(clip) = self.begin_pixels(padded(rect, 1)) else {
             return;
-        }
+        };
         let inv_w = 1.0 / w.max(1.0);
 
-        for y in y0..y1 {
+        for y in clip.top..clip.bottom {
             let py = y as f32 + 0.5 - cy;
-            for x in x0..x1 {
+            for x in clip.left..clip.right {
                 let px = x as f32 + 0.5 - cx;
                 let dist = sd_rounded_box(px, py, hx, hy, r);
                 if dist > 0.75 {
@@ -433,18 +440,13 @@ impl Canvas {
         fill: Option<(Color, f32)>,
         border: Option<(Color, f32, f32)>,
     ) {
-        self.ensure_cpu_sync();
-        let x0 = (cx - radius - 2.0).floor() as i32;
-        let y0 = (cy - radius - 2.0).floor() as i32;
-        let x1 = (cx + radius + 2.0).ceil() as i32;
-        let y1 = (cy + radius + 2.0).ceil() as i32;
-        let x0 = x0.max(0);
-        let y0 = y0.max(0);
-        let x1 = x1.min(self.width);
-        let y1 = y1.min(self.height);
-        for y in y0..y1 {
+        let pad = radius + 2.0;
+        let Some(clip) = self.begin_aa(cx - pad, cy - pad, cx + pad, cy + pad) else {
+            return;
+        };
+        for y in clip.top..clip.bottom {
             let dy = y as f32 + 0.5 - cy;
-            for x in x0..x1 {
+            for x in clip.left..clip.right {
                 let dx = x as f32 + 0.5 - cx;
                 let dist = (dx * dx + dy * dy).sqrt() - radius;
                 if dist > 0.75 {
@@ -484,21 +486,24 @@ impl Canvas {
         color: Color,
         alpha: f32,
     ) {
-        self.ensure_cpu_sync();
         let half = (thickness * 0.5).max(0.5);
         let pad = half + 1.5;
-        let min_x = (x0.min(x1) - pad).floor().max(0.0) as i32;
-        let max_x = (x0.max(x1) + pad).ceil().min(self.width as f32) as i32;
-        let min_y = (y0.min(y1) - pad).floor().max(0.0) as i32;
-        let max_y = (y0.max(y1) + pad).ceil().min(self.height as f32) as i32;
+        let Some(clip) = self.begin_aa(
+            x0.min(x1) - pad,
+            y0.min(y1) - pad,
+            x0.max(x1) + pad,
+            y0.max(y1) + pad,
+        ) else {
+            return;
+        };
 
         let dx = x1 - x0;
         let dy = y1 - y0;
         let len_sq = dx * dx + dy * dy;
 
-        for y in min_y..max_y {
+        for y in clip.top..clip.bottom {
             let py = y as f32 + 0.5;
-            for x in min_x..max_x {
+            for x in clip.left..clip.right {
                 let px = x as f32 + 0.5;
                 let t = if len_sq > 1e-6 {
                     (((px - x0) * dx + (py - y0) * dy) / len_sq).clamp(0.0, 1.0)
@@ -518,7 +523,6 @@ impl Canvas {
 
     /// Draws a smooth anti-aliased two-segment checkmark with a single union SDF (no overlap seam).
     pub fn draw_check_aa(&mut self, cx: f32, cy: f32, size: f32, thickness: f32, color: Color) {
-        self.ensure_cpu_sync();
         let ax = cx - size * 0.36;
         let ay = cy + size * 0.02;
         let bx = cx - size * 0.08;
@@ -528,14 +532,18 @@ impl Canvas {
 
         let half = (thickness * 0.5).max(0.75);
         let pad = half + 1.5;
-        let min_x = (ax.min(ex) - pad).floor().max(0.0) as i32;
-        let max_x = (ax.max(ex) + pad).ceil().min(self.width as f32) as i32;
-        let min_y = (ay.min(by).min(ey) - pad).floor().max(0.0) as i32;
-        let max_y = (ay.max(by).max(ey) + pad).ceil().min(self.height as f32) as i32;
+        let Some(clip) = self.begin_aa(
+            ax.min(ex) - pad,
+            ay.min(by).min(ey) - pad,
+            ax.max(ex) + pad,
+            ay.max(by).max(ey) + pad,
+        ) else {
+            return;
+        };
 
-        for y in min_y..max_y {
+        for y in clip.top..clip.bottom {
             let py = y as f32 + 0.5;
-            for x in min_x..max_x {
+            for x in clip.left..clip.right {
                 let px = x as f32 + 0.5;
                 let d1 = sd_segment(px, py, ax, ay, bx, by);
                 let d2 = sd_segment(px, py, bx, by, ex, ey);
@@ -550,17 +558,15 @@ impl Canvas {
 
     /// Draws a smooth anti-aliased plus icon (`+`) without center double-blending.
     pub fn draw_plus_aa(&mut self, cx: f32, cy: f32, arm: f32, thickness: f32, color: Color) {
-        self.ensure_cpu_sync();
         let half = (thickness * 0.5).max(0.75);
         let pad = arm + half + 1.5;
-        let min_x = (cx - pad).floor().max(0.0) as i32;
-        let max_x = (cx + pad).ceil().min(self.width as f32) as i32;
-        let min_y = (cy - pad).floor().max(0.0) as i32;
-        let max_y = (cy + pad).ceil().min(self.height as f32) as i32;
+        let Some(clip) = self.begin_aa(cx - pad, cy - pad, cx + pad, cy + pad) else {
+            return;
+        };
 
-        for y in min_y..max_y {
+        for y in clip.top..clip.bottom {
             let py = y as f32 + 0.5;
-            for x in min_x..max_x {
+            for x in clip.left..clip.right {
                 let px = x as f32 + 0.5;
                 let d1 = sd_segment(px, py, cx - arm, cy, cx + arm, cy);
                 let d2 = sd_segment(px, py, cx, cy - arm, cx, cy + arm);
@@ -583,17 +589,15 @@ impl Canvas {
         color: Color,
         alpha: f32,
     ) {
-        self.ensure_cpu_sync();
         let half = (thickness * 0.5).max(0.65);
         let pad = arm + half + 1.5;
-        let min_x = (cx - pad).floor().max(0.0) as i32;
-        let max_x = (cx + pad).ceil().min(self.width as f32) as i32;
-        let min_y = (cy - pad).floor().max(0.0) as i32;
-        let max_y = (cy + pad).ceil().min(self.height as f32) as i32;
+        let Some(clip) = self.begin_aa(cx - pad, cy - pad, cx + pad, cy + pad) else {
+            return;
+        };
 
-        for y in min_y..max_y {
+        for y in clip.top..clip.bottom {
             let py = y as f32 + 0.5;
-            for x in min_x..max_x {
+            for x in clip.left..clip.right {
                 let px = x as f32 + 0.5;
                 let d1 = sd_segment(px, py, cx - arm, cy - arm, cx + arm, cy + arm);
                 let d2 = sd_segment(px, py, cx + arm, cy - arm, cx - arm, cy + arm);
@@ -629,20 +633,18 @@ impl Canvas {
 
     /// Draws a minimal crescent moon icon (for switching to Dark theme).
     pub fn draw_moon_aa(&mut self, cx: f32, cy: f32, radius: f32, color: Color) {
-        self.ensure_cpu_sync();
         let outer_r = radius * 0.85;
         let cut_r = outer_r * 0.82;
         let cut_cx = cx + outer_r * 0.42;
         let cut_cy = cy - outer_r * 0.34;
         let pad = outer_r + 2.0;
-        let min_x = (cx - pad).floor().max(0.0) as i32;
-        let max_x = (cx + pad).ceil().min(self.width as f32) as i32;
-        let min_y = (cy - pad).floor().max(0.0) as i32;
-        let max_y = (cy + pad).ceil().min(self.height as f32) as i32;
+        let Some(clip) = self.begin_aa(cx - pad, cy - pad, cx + pad, cy + pad) else {
+            return;
+        };
 
-        for y in min_y..max_y {
+        for y in clip.top..clip.bottom {
             let py = y as f32 + 0.5;
-            for x in min_x..max_x {
+            for x in clip.left..clip.right {
                 let px = x as f32 + 0.5;
                 let d_outer = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - outer_r;
                 let d_cut = ((px - cut_cx).powi(2) + (py - cut_cy).powi(2)).sqrt() - cut_r;
@@ -682,25 +684,26 @@ impl Canvas {
 
     // 扫描线只覆盖图形内部，边缘按三个子采样的像素覆盖率混合。
     pub fn fill_polygon(&mut self, points: &[(f32, f32)], color: Color) {
-        self.ensure_cpu_sync();
-        let mut top = self.height;
-        let mut bottom = 0;
-        let mut left = self.width;
-        let mut right = 0;
+        let mut rect = RECT {
+            left: self.bounds.right,
+            top: self.bounds.bottom,
+            right: self.bounds.left,
+            bottom: self.bounds.top,
+        };
         for &(x, y) in points {
-            top = top.min(y.floor() as i32);
-            bottom = bottom.max(y.ceil() as i32);
-            left = left.min(x.floor() as i32);
-            right = right.max(x.ceil() as i32);
+            rect.top = rect.top.min(y.floor() as i32);
+            rect.bottom = rect.bottom.max(y.ceil() as i32);
+            rect.left = rect.left.min(x.floor() as i32);
+            rect.right = rect.right.max(x.ceil() as i32);
         }
-        left = left.max(0);
-        right = right.min(self.width);
-        if right <= left {
+        let Some(clip) = self.begin_pixels(rect) else {
             return;
-        }
+        };
+        let left = clip.left;
+        let right = clip.right;
         let mut crossings = Vec::with_capacity(points.len());
         let mut coverage = vec![0.0f32; (right - left) as usize];
-        for y in top.max(0)..bottom.min(self.height) {
+        for y in clip.top..clip.bottom {
             coverage.fill(0.0);
             for sample in [1.0 / 6.0, 0.5, 5.0 / 6.0] {
                 let sy = y as f32 + sample;
@@ -737,6 +740,9 @@ impl Canvas {
         color: Color,
         format: u32,
     ) {
+        if format & DT_NOCLIP == 0 && self.clip(rect).is_none() {
+            return;
+        }
         let dc = self.dc();
         let wide_text = wide(text);
         let old_font = SelectObject(dc, font);
@@ -775,6 +781,15 @@ impl Drop for Canvas {
             DeleteObject(self.bitmap);
             DeleteDC(self.dc);
         }
+    }
+}
+
+fn padded(rect: RECT, pad: i32) -> RECT {
+    RECT {
+        left: rect.left - pad,
+        top: rect.top - pad,
+        right: rect.right + pad,
+        bottom: rect.bottom + pad,
     }
 }
 

@@ -32,27 +32,70 @@ impl App {
         if dc.is_null() {
             return;
         }
-        let l = self.layout();
-        if let Some(mut canvas) = Canvas::new(dc, l.width, l.height) {
-            self.draw(&mut canvas, &l);
-            canvas.present_to(dc);
-        }
+        self.render(dc, paint.rcPaint);
         EndPaint(self.hwnd, &paint);
     }
 
-    unsafe fn draw(&self, c: &mut Canvas, l: &Layout) {
+    pub(super) unsafe fn render(&self, dc: HDC, bounds: RECT) {
+        if self.edit.is_null() {
+            return;
+        }
+        if let Some(mut canvas) = Canvas::new(dc, bounds) {
+            self.draw(&mut canvas, &self.layout(), bounds);
+            canvas.present_to(dc);
+        }
+    }
+
+    unsafe fn draw(&self, c: &mut Canvas, l: &Layout, bounds: RECT) {
         let t = self.theme();
-        c.fill_rect_alpha(rect(0, 0, c.width(), c.height()), t.surface, 1.0);
+        c.fill_rect_alpha(bounds, t.surface, 1.0);
+        if self.mode == Mode::Settings {
+            self.paint_settings(c, l, t);
+            return;
+        }
         if self.mode == Mode::Add {
             self.paint_add(c, l, t);
             return;
         }
+        let intersects = |r: RECT| {
+            r.left < bounds.right
+                && r.right > bounds.left
+                && r.top < bounds.bottom
+                && r.bottom > bounds.top
+        };
         if self.mode == Mode::List {
-            self.paint_header(c, l, t);
-            self.paint_filters(c, l, t);
-            self.paint_search(c, l, t);
-            self.paint_composer(c, l, t);
-        } else {
+            if l.wide() && bounds.left < l.sidebar {
+                c.fill_rect_alpha(rect(0, 0, l.sidebar, l.height), t.bg_top, 1.);
+                c.fill_rect_alpha(rect(l.sidebar - 1, 0, l.sidebar, l.height), t.divider, 1.);
+                if bounds.top < self.px(70) {
+                    self.brand(
+                        c,
+                        rect(self.px(22), self.px(6), l.sidebar, self.px(68)),
+                        t,
+                        false,
+                    );
+                }
+            }
+            if bounds.top < self.px(144) && bounds.right > l.sidebar {
+                self.paint_header(c, l, t);
+            }
+            if intersects(l.settings()) || (self.panel.open() && intersects(l.hide_panel())) {
+                self.paint_settings_button(c, l, t);
+            }
+            if intersects(RECT {
+                bottom: l.filter(3).bottom,
+                right: l.filter(3).right,
+                ..l.filter(0)
+            }) {
+                self.paint_filters(c, l, t);
+            }
+            if intersects(inset(l.search(), -self.px(4), -self.px(4))) {
+                self.paint_search(c, l, t);
+            }
+            if intersects(inset(l.composer(), -self.px(20), -self.px(22))) {
+                self.paint_composer(c, l, t);
+            }
+        } else if bounds.top < self.px(52) {
             let header = rect(l.margin, 0, l.theme().left, self.px(52));
             self.brand(c, header, t, true);
             let count = self.view.counts[Filter::Pending as usize];
@@ -65,8 +108,15 @@ impl App {
             );
             c.draw_hline(0, l.width, header.bottom - 1, t.divider, 1.0);
         }
-        self.paint_rows(c, l, t);
-        self.paint_footer(c, l, t);
+        if intersects(l.card()) {
+            self.paint_rows(c, l, t, bounds);
+        }
+        if bounds.bottom > l.card().bottom
+            || (l.wide() && bounds.left < l.sidebar && bounds.bottom > l.height - self.px(110))
+            || (self.mode == Mode::Preview && bounds.top < self.px(52))
+        {
+            self.paint_footer(c, l, t);
+        }
     }
 
     unsafe fn brand(&self, c: &mut Canvas, area: RECT, t: Theme, small: bool) {
@@ -84,16 +134,6 @@ impl App {
     }
 
     unsafe fn paint_header(&self, c: &mut Canvas, l: &Layout, t: Theme) {
-        if l.wide() {
-            c.fill_rect_alpha(rect(0, 0, l.sidebar, l.height), t.bg_top, 1.0);
-            c.fill_rect_alpha(rect(l.sidebar - 1, 0, l.sidebar, l.height), t.divider, 1.0);
-            self.brand(
-                c,
-                rect(self.px(22), self.px(6), l.sidebar, self.px(68)),
-                t,
-                false,
-            );
-        }
         let area = rect(l.sidebar, 0, l.width, self.px(144));
         landscape(c, area, t.is_dark);
         let left = l.sidebar + l.margin;
@@ -376,7 +416,7 @@ impl App {
         self.primary_button(c, submit, HitTarget::AddSubmitBtn, "添加待办", false);
     }
 
-    unsafe fn paint_rows(&self, c: &mut Canvas, l: &Layout, t: Theme) {
+    unsafe fn paint_rows(&self, c: &mut Canvas, l: &Layout, t: Theme, bounds: RECT) {
         let indices = &self.view.indices;
         if indices.is_empty() {
             self.paint_empty(c, l, t);
@@ -391,6 +431,9 @@ impl App {
             .enumerate()
         {
             let row = l.row(offset, scrollbar.is_some());
+            if row.bottom <= bounds.top || row.top >= bounds.bottom {
+                continue;
+            }
             let todo = &self.store.todos()[index];
             let id = todo.id;
             let hovered = self.hovered.row_id() == Some(id);
@@ -741,7 +784,16 @@ impl App {
                 t.text_secondary,
                 DT_LEFT,
             );
-            self.hover_button(c, switch, HitTarget::Preview, t);
+            self.hover_button(
+                c,
+                switch,
+                if self.panel.open() {
+                    HitTarget::ExpandToList
+                } else {
+                    HitTarget::Preview
+                },
+                t,
+            );
             let top = (switch.top + switch.bottom) / 2 - self.px(6);
             let left = switch.left + self.px(12);
             let box_rect = rect(left, top, left + self.px(16), top + self.px(12));
@@ -767,7 +819,11 @@ impl App {
                     left: switch.left + self.px(35),
                     ..switch
                 },
-                "预览",
+                if self.panel.open() {
+                    "展开"
+                } else {
+                    "预览"
+                },
                 self.small_font,
                 t.text_secondary,
                 DT_LEFT,

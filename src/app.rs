@@ -1,15 +1,19 @@
+mod edge;
 mod landscape;
 mod layout;
 mod paint;
+mod preferences;
 
 use crate::canvas::{create_app_icon, Canvas, Color};
 use crate::list::{Filter, ListView};
+use crate::settings::{self, Edge, Settings};
 use crate::store::{data_directory, normalize_input, TodoStore};
 use crate::theme::{
-    apply_dwm_theme, enable_dpi_awareness, window_dpi, Theme, ThemeKind, LIGHT_THEME,
+    apply_dwm_theme, enable_dpi_awareness, window_dpi, Theme, DARK_THEME, LIGHT_THEME,
 };
 use crate::wide;
 use crate::APP_NAME;
+use preferences::Setting;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
@@ -43,6 +47,8 @@ const MENU_ADD: u32 = 1002;
 const MENU_PREVIEW: u32 = 1003;
 const MENU_THEME: u32 = 1004;
 const MENU_EXIT: u32 = 1005;
+const MENU_SETTINGS: u32 = 1006;
+const DATE_TIMER: usize = 1;
 
 const TRAY_ID: u32 = 1;
 const EDIT_ID: usize = 101;
@@ -54,12 +60,16 @@ enum Mode {
     List,
     Preview,
     Add,
+    Settings,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HitTarget {
     None,
     ThemeToggle,
+    Settings,
+    Setting(Setting),
+    HidePanel,
     ExpandToList,
     InlineBar,
     Search,
@@ -102,7 +112,7 @@ impl HitTarget {
 }
 
 pub fn run() -> Result<(), String> {
-    let store = TodoStore::load(data_directory()?)?;
+    let startup = std::env::args_os().skip(1).any(|arg| arg == "--startup");
     #[cfg(debug_assertions)]
     let isolated = std::env::var_os("TODOLIST_ISOLATED").is_some();
     #[cfg(not(debug_assertions))]
@@ -124,7 +134,7 @@ pub fn run() -> Result<(), String> {
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 let class_name = wide(WINDOW_CLASS);
                 let existing = FindWindowW(class_name.as_ptr(), null());
-                if !existing.is_null() {
+                if !startup && !existing.is_null() {
                     PostMessageW(existing, WM_WAKE_EXISTING, 0, 0);
                 }
                 CloseHandle(m);
@@ -133,6 +143,8 @@ pub fn run() -> Result<(), String> {
             m
         };
 
+        let settings = Settings::load()?;
+        let store = TodoStore::load(data_directory()?)?;
         let class_name = wide(if isolated {
             "TODOList.NativeWindow.Preview"
         } else {
@@ -173,7 +185,7 @@ pub fn run() -> Result<(), String> {
 
         let taskbar_name = wide("TaskbarCreated");
         let taskbar_message = RegisterWindowMessageW(taskbar_name.as_ptr());
-        let mut app = App::new(store, icon, owns_icon, taskbar_message, isolated);
+        let mut app = App::new(store, settings, icon, owns_icon, taskbar_message, isolated);
         let title = wide(APP_NAME);
         let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
         let hwnd = CreateWindowExW(
@@ -207,8 +219,12 @@ pub fn run() -> Result<(), String> {
             return Err(error);
         }
 
-        app.show_list(false);
-        app.warn_about_hotkeys();
+        if startup && (app.tray_added || isolated) {
+            app.watch_edge();
+        } else {
+            app.show_list(false);
+            app.warn_about_hotkeys();
+        }
         let loop_result = app.message_loop();
         UnregisterClassW(class_name.as_ptr(), h_instance);
         if !mutex.is_null() {
@@ -229,7 +245,10 @@ struct App {
     store: TodoStore,
     mode: Mode,
     filter: Filter,
-    theme_kind: ThemeKind,
+    settings: Settings,
+    autostart: bool,
+    setting_focus: Option<usize>,
+    panel: edge::Panel,
     selected_id: Option<u64>,
     scroll_row: usize,
     normal_rect: Option<RECT>,
@@ -265,6 +284,7 @@ struct App {
 impl App {
     fn new(
         store: TodoStore,
+        settings: Settings,
         icon: HICON,
         owns_icon: bool,
         taskbar_message: u32,
@@ -281,7 +301,10 @@ impl App {
             store,
             mode: Mode::List,
             filter: Filter::All,
-            theme_kind: ThemeKind::Light,
+            settings,
+            autostart: false,
+            setting_focus: None,
+            panel: edge::Panel::default(),
             selected_id: None,
             scroll_row: 0,
             normal_rect: None,
@@ -316,12 +339,28 @@ impl App {
     }
 
     fn theme(&self) -> Theme {
-        self.theme_kind.palette()
+        if self.settings.dark {
+            DARK_THEME
+        } else {
+            LIGHT_THEME
+        }
     }
 
     unsafe fn on_create(&mut self, hwnd: HWND) -> Result<(), String> {
         self.hwnd = hwnd;
         self.dpi = window_dpi(hwnd);
+        if !self.isolated {
+            if self.settings.hotkeys {
+                self.register_hotkeys();
+            }
+            self.add_tray_icon();
+        }
+        Ok(())
+    }
+
+    // 登录后静默常驻时，首次打开窗口才加载编辑控件、字体和桌面主题。
+    unsafe fn init_ui(&mut self) -> Result<(), String> {
+        let hwnd = self.hwnd;
         self.arrow_cursor = LoadCursorW(null_mut(), IDC_ARROW);
         self.hand_cursor = LoadCursorW(null_mut(), IDC_HAND);
         self.ibeam_cursor = LoadCursorW(null_mut(), IDC_IBEAM);
@@ -364,13 +403,30 @@ impl App {
             SendMessageW(*control, EM_SETCUEBANNER, 1, wide(hint).as_ptr() as LPARAM);
         }
 
-        if !self.isolated {
-            self.register_hotkeys();
-            self.add_tray_icon();
-        }
-        self.layout_children();
-        SetTimer(hwnd, 1, 60_000, None);
         Ok(())
+    }
+
+    unsafe fn release_idle_ui(&mut self) {
+        if self.edit.is_null() {
+            return;
+        }
+        // 保留尚未保存的输入和编辑状态。
+        if self.editing_id.is_some()
+            || [self.edit, self.search, self.quick]
+                .iter()
+                .any(|&input| GetWindowTextLengthW(input) != 0)
+        {
+            return;
+        }
+        for input in [self.edit, self.search, self.quick] {
+            DestroyWindow(input);
+        }
+        self.edit = null_mut();
+        self.search = null_mut();
+        self.quick = null_mut();
+        self.free_fonts();
+        DeleteObject(self.surface_brush);
+        self.surface_brush = null_mut();
     }
 
     unsafe fn rebuild_fonts(&mut self) -> Result<(), String> {
@@ -456,13 +512,14 @@ impl App {
     }
 
     unsafe fn toggle_theme(&mut self) {
-        self.theme_kind = self.theme_kind.toggled();
-        let _ = self.rebuild_surface_brush();
-        apply_dwm_theme(self.hwnd, self.theme());
-        for input in [self.edit, self.search, self.quick] {
-            InvalidateRect(input, null(), 1);
+        self.apply_setting(Setting::Dark);
+    }
+
+    unsafe fn unregister_hotkeys(&mut self) {
+        for key in [HOTKEY_LIST, HOTKEY_ADD, HOTKEY_PREVIEW] {
+            UnregisterHotKey(self.hwnd, key);
         }
-        self.invalidate();
+        self.hotkey_failures.clear();
     }
 
     unsafe fn register_hotkeys(&mut self) {
@@ -502,7 +559,7 @@ impl App {
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         data.uCallbackMessage = WM_TRAY;
         data.hIcon = self.icon;
-        set_notify_tip(&mut data, "TODOList｜Ctrl+Alt+T 打开｜Ctrl+Alt+N 添加");
+        set_notify_tip(&mut data, "TODOList｜单击打开清单，右键查看菜单");
         self.tray_added = Shell_NotifyIconW(NIM_ADD, &data) != 0;
     }
 
@@ -531,6 +588,10 @@ impl App {
                 }
                 if message.message == WM_KEYDOWN {
                     let key = message.wParam as u16;
+                    if key == VK_OEM_COMMA && GetKeyState(VK_CONTROL as i32) < 0 {
+                        self.show_settings();
+                        continue;
+                    }
                     if self.mode == Mode::List
                         && key == b'F' as u16
                         && GetKeyState(VK_CONTROL as i32) < 0
@@ -581,7 +642,7 @@ impl App {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if message == self.taskbar_message && self.taskbar_message != 0 {
+        if message == self.taskbar_message && !self.isolated && self.taskbar_message != 0 {
             self.tray_added = false;
             self.add_tray_icon();
             return 0;
@@ -599,15 +660,44 @@ impl App {
                 0
             }
             WM_ERASEBKGND => 1,
-            WM_TIMECHANGE | WM_TIMER => {
-                if self.mode == Mode::List && is_visible(hwnd) {
-                    self.invalidate();
+            WM_TIMECHANGE => {
+                self.schedule_date_refresh();
+                self.invalidate();
+                0
+            }
+            WM_TIMER if wparam == DATE_TIMER => {
+                self.schedule_date_refresh();
+                let l = self.layout();
+                let date = layout::rect(l.sidebar, 0, l.width, self.px(100));
+                InvalidateRect(hwnd, &date, 0);
+                0
+            }
+            WM_TIMER if wparam == edge::PANEL_TIMER => {
+                self.on_panel_timer();
+                0
+            }
+            WM_INPUT => {
+                self.on_pointer_input();
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
+            WM_PRINTCLIENT => {
+                self.render(wparam as HDC, client_rect(hwnd));
+                0
+            }
+            WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+                self.panel.reset_monitor();
+                if self.panel.open() {
+                    self.hide_window();
                 }
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
+            WM_SYSCOMMAND if wparam as u32 & 0xfff0 == SC_MINIMIZE => {
+                self.hide_window();
                 0
             }
             WM_SIZE => {
                 if wparam as u32 == SIZE_MINIMIZED {
-                    ShowWindow(hwnd, SW_HIDE);
+                    self.hide_window();
                 } else {
                     self.layout_children();
                     self.clamp_scroll();
@@ -619,7 +709,11 @@ impl App {
                 let new_dpi = (wparam & 0xffff) as i32;
                 if new_dpi > 0 && new_dpi != self.dpi {
                     self.dpi = new_dpi;
-                    let _ = self.rebuild_fonts();
+                    if !self.edit.is_null() {
+                        if let Err(error) = self.rebuild_fonts() {
+                            self.show_error("无法更新界面字体", &error);
+                        }
+                    }
                     let suggested = &*(lparam as *const RECT);
                     SetWindowPos(
                         hwnd,
@@ -637,7 +731,7 @@ impl App {
                 0
             }
             WM_EXITSIZEMOVE => {
-                if self.mode == Mode::List && is_visible(hwnd) {
+                if self.mode == Mode::List && !self.panel.open() && is_visible(hwnd) {
                     self.normal_rect = Some(window_rect(hwnd));
                 }
                 0
@@ -648,6 +742,7 @@ impl App {
                     Mode::List => (420, 430),
                     Mode::Preview => (340, 300),
                     Mode::Add => (420, 176),
+                    Mode::Settings => (460, 432),
                 };
                 let (width, height) = self.window_size_for_client(client_width, client_height);
                 info.ptMinTrackSize.x = width;
@@ -667,10 +762,7 @@ impl App {
             }
             WM_MOUSELEAVE => {
                 self.tracking_mouse = false;
-                if self.hovered != HitTarget::None {
-                    self.hovered = HitTarget::None;
-                    self.invalidate();
-                }
+                self.set_hover(HitTarget::None);
                 0
             }
             WM_LBUTTONDOWN => {
@@ -688,6 +780,9 @@ impl App {
             WM_CAPTURECHANGED => {
                 self.dragging_scroll = false;
                 self.pressed = HitTarget::None;
+                if self.panel.open() {
+                    self.on_pointer_input();
+                }
                 0
             }
             WM_SETCURSOR => {
@@ -748,11 +843,10 @@ impl App {
     }
 
     unsafe fn on_destroy(&mut self) {
-        KillTimer(self.hwnd, 1);
+        KillTimer(self.hwnd, DATE_TIMER);
+        self.panel.stop(self.hwnd);
         self.remove_tray_icon();
-        UnregisterHotKey(self.hwnd, HOTKEY_LIST);
-        UnregisterHotKey(self.hwnd, HOTKEY_ADD);
-        UnregisterHotKey(self.hwnd, HOTKEY_PREVIEW);
+        self.unregister_hotkeys();
         if self.owns_icon {
             DestroyIcon(self.icon);
         }
@@ -765,6 +859,10 @@ impl App {
     }
 
     unsafe fn on_key(&mut self, key: u16) -> LRESULT {
+        if self.mode == Mode::Settings {
+            self.settings_key(key);
+            return 0;
+        }
         if self.mode == Mode::Add {
             if key == VK_ESCAPE {
                 self.cancel_add();
@@ -817,7 +915,10 @@ impl App {
             self.scroll_row = 0;
             self.selected_id = self.id_at(0);
         }
-        if matches!(code, EN_CHANGE | EN_KILLFOCUS | EN_SETFOCUS) {
+        if matches!(code, EN_KILLFOCUS | EN_SETFOCUS) {
+            if self.panel.open() && code == EN_KILLFOCUS {
+                self.on_pointer_input();
+            }
             if code == EN_KILLFOCUS && control_id != QUICK_ID {
                 let input = if control_id == SEARCH_ID {
                     self.search
@@ -849,7 +950,7 @@ impl App {
         let open = wide("打开清单");
         let add = wide("快速添加");
         let preview = wide("快速预览");
-        let theme_label = wide(if self.theme_kind == ThemeKind::Light {
+        let theme_label = wide(if !self.settings.dark {
             "切换深色主题"
         } else {
             "切换浅色主题"
@@ -859,6 +960,12 @@ impl App {
         AppendMenuW(menu, MF_STRING, MENU_ADD as usize, add.as_ptr());
         AppendMenuW(menu, MF_STRING, MENU_PREVIEW as usize, preview.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            MENU_SETTINGS as usize,
+            wide("设置").as_ptr(),
+        );
         AppendMenuW(menu, MF_STRING, MENU_THEME as usize, theme_label.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, MENU_EXIT as usize, exit.as_ptr());
@@ -882,6 +989,7 @@ impl App {
             MENU_ADD => self.show_add(),
             MENU_PREVIEW => self.show_list(true),
             MENU_THEME => self.toggle_theme(),
+            MENU_SETTINGS => self.show_settings(),
             MENU_EXIT => {
                 DestroyWindow(self.hwnd);
             }
@@ -891,29 +999,41 @@ impl App {
 
     fn hide_window(&mut self) {
         unsafe {
-            if self.mode == Mode::List && is_visible(self.hwnd) {
+            if !self.tray_added && !self.isolated {
+                self.add_tray_icon();
+            }
+            if self.mode == Mode::List
+                && !self.panel.open()
+                && is_visible(self.hwnd)
+                && IsIconic(self.hwnd) == 0
+                && IsZoomed(self.hwnd) == 0
+            {
                 self.normal_rect = Some(window_rect(self.hwnd));
             }
-            if self.mode == Mode::Preview || self.mode == Mode::Add {
-                SetWindowPos(
-                    self.hwnd,
-                    HWND_NOTOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
-            ShowWindow(self.hwnd, SW_HIDE);
+            KillTimer(self.hwnd, DATE_TIMER);
+            self.hide_panel_or_window();
+            self.view = ListView::default();
+            self.release_idle_ui();
+            self.watch_edge();
         }
     }
 
-    unsafe fn change_mode(&mut self, mode: Mode) {
+    unsafe fn change_mode(&mut self, mode: Mode) -> bool {
+        if self.edit.is_null() {
+            if let Err(error) = self.init_ui() {
+                self.show_error("无法打开界面", &error);
+                DestroyWindow(self.hwnd);
+                return false;
+            }
+        }
+        self.panel.stop(self.hwnd);
+        KillTimer(self.hwnd, DATE_TIMER);
         if IsIconic(self.hwnd) != 0 || IsZoomed(self.hwnd) != 0 {
             ShowWindow(self.hwnd, SW_RESTORE);
         }
-        if self.mode == Mode::List && is_visible(self.hwnd) {
+        if self.panel.open() {
+            self.hide_panel_or_window();
+        } else if self.mode == Mode::List && is_visible(self.hwnd) {
             self.normal_rect = Some(window_rect(self.hwnd));
         }
         self.mode = mode;
@@ -922,16 +1042,31 @@ impl App {
         self.dragging_scroll = false;
         let style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
         let resize = WS_THICKFRAME | WS_MAXIMIZEBOX;
-        let style = if mode == Mode::Add {
+        let style = if matches!(mode, Mode::Add | Mode::Settings) {
             style & !resize
         } else {
             style | resize
         };
         SetWindowLongW(self.hwnd, GWL_STYLE, style as i32);
+        true
+    }
+
+    unsafe fn schedule_date_refresh(&self) {
+        KillTimer(self.hwnd, DATE_TIMER);
+        if self.mode != Mode::List || !is_visible(self.hwnd) || self.panel.open() {
+            return;
+        }
+        let mut now = zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut now);
+        let elapsed =
+            (u32::from(now.wHour) * 60 + u32::from(now.wMinute)) * 60 + u32::from(now.wSecond);
+        SetTimer(self.hwnd, DATE_TIMER, (86400 - elapsed) * 1000, None);
     }
 
     unsafe fn show_list(&mut self, preview: bool) {
-        self.change_mode(if preview { Mode::Preview } else { Mode::List });
+        if !self.change_mode(if preview { Mode::Preview } else { Mode::List }) {
+            return;
+        }
         self.refresh_view();
         let rect = if preview {
             self.selected_id = self.id_at(0);
@@ -942,13 +1077,16 @@ impl App {
                 .unwrap_or_else(|| self.centered_rect(856, 602))
         };
         self.present(rect);
+        self.schedule_date_refresh();
         self.ensure_selection();
         self.ensure_selected_visible();
         self.invalidate();
     }
 
     unsafe fn show_add(&mut self) {
-        self.change_mode(Mode::Add);
+        if !self.change_mode(Mode::Add) {
+            return;
+        }
         self.present(self.centered_rect(520, 176));
         SendMessageW(self.quick, EM_SETSEL, 0, -1);
     }
@@ -956,7 +1094,7 @@ impl App {
     unsafe fn present(&self, rect: RECT) {
         SetWindowPos(
             self.hwnd,
-            if self.mode == Mode::List {
+            if matches!(self.mode, Mode::List | Mode::Settings) {
                 HWND_NOTOPMOST
             } else {
                 HWND_TOPMOST
@@ -1174,7 +1312,7 @@ impl App {
         self.selected_id = self.id_at(next);
         self.ensure_selected_visible();
         unsafe {
-            self.invalidate();
+            self.invalidate_rows();
         }
     }
 
@@ -1251,7 +1389,7 @@ impl App {
     }
 
     unsafe fn scroll_by(&mut self, rows: i32) {
-        if self.mode == Mode::Add {
+        if matches!(self.mode, Mode::Add | Mode::Settings) {
             return;
         }
         let previous = self.scroll_row;
@@ -1259,7 +1397,7 @@ impl App {
         self.clamp_scroll();
         if previous != self.scroll_row {
             self.hovered = HitTarget::None;
-            self.invalidate();
+            self.invalidate_rows();
         }
     }
 
@@ -1306,6 +1444,15 @@ impl App {
     fn hit_test(&self, x: i32, y: i32) -> HitTarget {
         let l = self.layout();
         let hit = |rect| pt_in_rect(rect, x, y);
+        if self.mode == Mode::Settings {
+            return self.settings_hit(&l, x, y);
+        }
+        if self.mode == Mode::List && hit(l.settings()) {
+            return HitTarget::Settings;
+        }
+        if self.panel.open() && hit(l.hide_panel()) {
+            return HitTarget::HidePanel;
+        }
         if self.mode == Mode::Add {
             let (cancel, submit) = l.add_actions();
             if hit(submit) {
@@ -1323,7 +1470,7 @@ impl App {
             return HitTarget::ThemeToggle;
         }
         if hit(l.preview()) {
-            return if self.mode == Mode::Preview {
+            return if self.mode == Mode::Preview || self.panel.open() {
                 HitTarget::ExpandToList
             } else {
                 HitTarget::Preview
@@ -1442,16 +1589,58 @@ impl App {
                     / travel as i64) as usize;
                 if next_row != self.scroll_row {
                     self.scroll_row = next_row.min(max_scroll);
-                    self.invalidate();
+                    self.invalidate_rows();
                 }
             }
             return;
         }
 
         let target = self.hit_test(x, y);
-        if target != self.hovered {
-            self.hovered = target;
-            self.invalidate();
+        self.set_hover(target);
+    }
+
+    unsafe fn set_hover(&mut self, target: HitTarget) {
+        if self.hovered == target {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.hovered, target);
+        let l = self.layout();
+        for hit in [previous, target] {
+            let region = if let Some(id) = hit.row_id() {
+                let visible = l.visible_rows();
+                let Some(offset) = self
+                    .view
+                    .indices
+                    .iter()
+                    .skip(self.scroll_row)
+                    .take(visible)
+                    .position(|&i| self.store.todos()[i].id == id)
+                else {
+                    continue;
+                };
+                let mut row = l.row(offset, self.view.indices.len() > visible);
+                row.bottom += 1;
+                row
+            } else {
+                match hit {
+                    HitTarget::None | HitTarget::InlineBar | HitTarget::Search => continue,
+                    HitTarget::InlineSubmit => l.submit(),
+                    HitTarget::CancelEdit => l.cancel_edit(),
+                    HitTarget::ClearSearch => l.clear_search(),
+                    HitTarget::FilterTab(filter) => l.filter(filter as usize),
+                    HitTarget::ThemeToggle => l.theme(),
+                    HitTarget::Settings => l.settings(),
+                    HitTarget::HidePanel => l.hide_panel(),
+                    HitTarget::Setting(setting) => l.setting_rect(setting),
+                    HitTarget::ExpandToList | HitTarget::Preview => l.preview(),
+                    HitTarget::EmptyAddBtn => l.empty_button(),
+                    HitTarget::UndoBtn => l.undo().1,
+                    HitTarget::AddSubmitBtn => l.add_actions().1,
+                    HitTarget::AddCancelBtn => l.add_actions().0,
+                    _ => l.card(),
+                }
+            };
+            InvalidateRect(self.hwnd, &region, 0);
         }
     }
 
@@ -1482,7 +1671,7 @@ impl App {
                 SetFocus(self.hwnd);
                 if self.selected_id != Some(id) {
                     self.selected_id = Some(id);
-                    self.invalidate();
+                    self.invalidate_rows();
                 }
             }
             HitTarget::ScrollbarThumb => {
@@ -1506,7 +1695,7 @@ impl App {
                     let desired = (y - track.top - thumb_h / 2).clamp(0, travel);
                     self.scroll_row = ((desired as i64 * max_scroll as i64 + travel as i64 / 2)
                         / travel as i64) as usize;
-                    self.invalidate();
+                    self.invalidate_rows();
                 }
             }
             HitTarget::None => {
@@ -1525,7 +1714,7 @@ impl App {
         if self.dragging_scroll {
             self.dragging_scroll = false;
             ReleaseCapture();
-            self.invalidate();
+            self.invalidate_rows();
             return;
         }
         let pressed = self.pressed;
@@ -1546,6 +1735,9 @@ impl App {
 
         match target {
             HitTarget::ThemeToggle => self.toggle_theme(),
+            HitTarget::Settings => self.show_settings(),
+            HitTarget::Setting(setting) => self.apply_setting(setting),
+            HitTarget::HidePanel => self.hide_window(),
             HitTarget::ExpandToList => self.show_list(false),
             HitTarget::Preview => self.show_list(true),
             HitTarget::InlineSubmit => {
@@ -1576,6 +1768,7 @@ impl App {
             }
             HitTarget::AddSubmitBtn => self.submit_input(),
             HitTarget::AddCancelBtn => self.cancel_add(),
+            HitTarget::RowBody(_) | HitTarget::ScrollbarTrack => {}
             _ => self.invalidate(),
         }
     }
@@ -1615,6 +1808,10 @@ impl App {
             ShowWindow(input, if show { SW_SHOW } else { SW_HIDE });
         }
     }
+    unsafe fn invalidate_rows(&self) {
+        InvalidateRect(self.hwnd, &self.layout().card(), 0);
+    }
+
     unsafe fn invalidate(&self) {
         InvalidateRect(self.hwnd, null(), 0);
     }
@@ -1636,7 +1833,7 @@ impl App {
             bottom: self.px(client_height),
         };
         unsafe {
-            let style = if self.mode == Mode::Add {
+            let style = if matches!(self.mode, Mode::Add | Mode::Settings) {
                 WS_OVERLAPPEDWINDOW & !(WS_THICKFRAME | WS_MAXIMIZEBOX)
             } else {
                 WS_OVERLAPPEDWINDOW
