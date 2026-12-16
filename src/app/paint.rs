@@ -55,6 +55,7 @@ impl App {
         }
         if self.mode == Mode::Add {
             self.paint_add(c, l, t);
+            self.paint_details(c, l, t);
             return;
         }
         let intersects = |r: RECT| {
@@ -91,6 +92,9 @@ impl App {
             }
             if intersects(inset(l.search(), -self.px(4), -self.px(4))) {
                 self.paint_search(c, l, t);
+            }
+            if intersects(l.details()) {
+                self.paint_details(c, l, t);
             }
             if intersects(inset(l.composer(), -self.px(20), -self.px(22))) {
                 self.paint_composer(c, l, t);
@@ -416,6 +420,171 @@ impl App {
         self.primary_button(c, submit, HitTarget::AddSubmitBtn, "添加待办", false);
     }
 
+    fn small_icon(&self, c: &mut Canvas, x: f32, y: f32, image: bool, color: Color) {
+        let s = self.pxf(1.);
+        let line = |c: &mut Canvas, a: f32, b: f32, d: f32, e: f32| {
+            c.draw_line_aa(
+                (x + a * s, y + b * s),
+                (x + d * s, y + e * s),
+                1.4 * s,
+                color,
+                1.,
+            )
+        };
+        let r = rect(
+            (x - 7. * s) as i32,
+            (y - 6. * s) as i32,
+            (x + 7. * s) as i32,
+            (y + 6. * s) as i32,
+        );
+        c.draw_round_rect(r, s * 2., None, Some((color, 1., 1.4 * s)));
+        if image {
+            c.draw_circle(x - 3. * s, y - 2. * s, 1.2 * s, Some((color, 1.)), None);
+            line(c, -5.8, 3., -2., 0.);
+            line(c, -2., 0., 0., 1.6);
+            line(c, 0., 1.6, 3., -1.7);
+            line(c, 3., -1.7, 6., 1.);
+        } else {
+            for a in [-3., 3.] {
+                line(c, a, -7., a, -4.);
+            }
+            line(c, -6., -1.8, 6., -1.8);
+            line(c, -3., 1.8, -1., 1.8);
+        }
+    }
+
+    unsafe fn paint_details(&self, c: &mut Canvas, l: &Layout, t: Theme) {
+        let details = if self.mode == Mode::Add {
+            &self.quick_details
+        } else {
+            &self.details
+        };
+        for image in [false, true] {
+            let (r, target) = if image {
+                (l.image_button(), HitTarget::Images)
+            } else {
+                (l.due_button(), HitTarget::SetDeadline)
+            };
+            let count = details.images.len();
+            let active = if image {
+                count > 0
+            } else {
+                details.due.is_some()
+            };
+            let label = if image {
+                if count > 0 {
+                    format!("图片  {count}")
+                } else {
+                    "添加图片".into()
+                }
+            } else {
+                details
+                    .due
+                    .map_or_else(|| "截止时间".into(), |due| format!("{}  截止", due.local()))
+            };
+            let color = if active || self.hovered == target {
+                t.accent_text
+            } else {
+                t.text_secondary
+            };
+            let w =
+                (c.measure_text(&label, self.small_font).cx + self.px(42)).min(r.right - r.left);
+            let x = if image { r.right - w } else { r.left };
+            let button = rect(x, r.top, x + w, r.bottom);
+            if active || self.hovered == target {
+                c.draw_round_rect(
+                    button,
+                    self.pxf(8.),
+                    Some((
+                        if active {
+                            t.accent_soft
+                        } else {
+                            t.surface_subtle
+                        },
+                        1.,
+                    )),
+                    None,
+                );
+            }
+            self.small_icon(c, (x + self.px(16)) as f32, center(r).1, image, color);
+            c.draw_text(
+                RECT {
+                    left: x + self.px(31),
+                    ..button
+                },
+                &label,
+                self.small_font,
+                color,
+                DT_LEFT,
+            );
+        }
+    }
+
+    unsafe fn paint_metadata(
+        &self,
+        c: &mut Canvas,
+        l: &Layout,
+        t: Theme,
+        row: RECT,
+        todo: &crate::store::Todo,
+        clock: &crate::time::Clock,
+    ) {
+        let mut text = l.detail_line(row, !todo.images.is_empty());
+        if !todo.images.is_empty() {
+            let badge = l.image_badge(row);
+            let hovered = self.hovered == HitTarget::PreviewImages(todo.id);
+            if hovered {
+                c.draw_round_rect(badge, self.pxf(6.), Some((t.accent_soft, 1.)), None);
+            }
+            let color = if hovered {
+                t.accent_text
+            } else {
+                t.text_secondary
+            };
+            self.small_icon(
+                c,
+                (badge.left + self.px(13)) as f32,
+                center(badge).1,
+                true,
+                color,
+            );
+            c.draw_text(
+                RECT {
+                    left: badge.left + self.px(26),
+                    ..badge
+                },
+                &format!("{} 张", todo.images.len()),
+                self.small_font,
+                color,
+                DT_LEFT,
+            );
+        }
+        if let Some(due) = todo.due {
+            let late = !todo.done && due.overdue(clock);
+            let label = format!("{} {}", if late { "逾期" } else { "截止" }, due.local());
+            c.draw_text(
+                text,
+                &label,
+                self.small_font,
+                if late {
+                    t.danger
+                } else if todo.done {
+                    t.text_muted
+                } else {
+                    t.accent_text
+                },
+                DT_LEFT,
+            );
+            text.left += c.measure_text(&label, self.small_font).cx + self.px(16);
+        }
+        if let Some(created) = todo.created_at.and_then(crate::time::creation_text) {
+            let label = format!("创建 {created}");
+            if c.measure_text(&label, self.small_font).cx <= text.right - text.left {
+                c.draw_text(text, &label, self.small_font, t.text_muted, DT_LEFT);
+            }
+        }
+    }
+
     unsafe fn paint_rows(&self, c: &mut Canvas, l: &Layout, t: Theme, bounds: RECT) {
         let indices = &self.view.indices;
         if indices.is_empty() {
@@ -424,6 +593,7 @@ impl App {
         }
         let visible = l.visible_rows();
         let scrollbar = self.scrollbar_rects(l.card(), indices.len(), visible);
+        let clock = crate::time::Clock::now();
         for (offset, &index) in indices
             .iter()
             .skip(self.scroll_row)
@@ -434,7 +604,7 @@ impl App {
             if row.bottom <= bounds.top || row.top >= bounds.bottom {
                 continue;
             }
-            let todo = &self.store.todos()[index];
+            let todo = &self.store().todos()[index];
             let id = todo.id;
             let hovered = self.hovered.row_id() == Some(id);
             let selected = self.selected_id == Some(id);
@@ -451,7 +621,7 @@ impl App {
                     None,
                 );
             } else if offset > 0 {
-                let previous = self.store.todos()[indices[self.scroll_row + offset - 1]].id;
+                let previous = self.store().todos()[indices[self.scroll_row + offset - 1]].id;
                 if !self.show_actions(previous) {
                     c.draw_hline(
                         l.checkbox_right(row),
@@ -463,7 +633,12 @@ impl App {
                 }
             }
             let x = (row.left + l.checkbox_right(row)) as f32 * 0.5;
-            let y = center(row).1;
+            let plain = todo.plain();
+            let y = if plain {
+                center(row).1
+            } else {
+                (row.top + self.px(17)) as f32
+            };
             let radius = self.pxf(if self.mode == Mode::Preview { 8. } else { 9. });
             if todo.done {
                 c.draw_circle(x, y, radius, Some((t.done, 1.)), None);
@@ -476,7 +651,7 @@ impl App {
                 };
                 c.draw_circle(x, y, radius, None, Some((ring, 1., self.pxf(1.6))));
             }
-            let (edit, delete, star) = l.row_actions(row);
+            let (edit, delete, star) = l.row_actions(row, plain);
             let (sx, sy) = center(star);
             let marked = todo.important || self.hovered == HitTarget::RowStar(id);
             self.star(
@@ -496,8 +671,15 @@ impl App {
                 l.checkbox_right(row),
                 row.top,
                 right - self.px(6),
-                row.bottom,
+                if plain {
+                    row.bottom
+                } else {
+                    row.top + self.px(32)
+                },
             );
+            if !plain {
+                self.paint_metadata(c, l, t, row, todo, &clock);
+            }
             let font = if todo.done {
                 self.done_font
             } else {
@@ -614,7 +796,7 @@ impl App {
         } else {
             match self.filter {
                 Filter::Done => ("还没有完成的待办", "勾选待办左侧的圆圈，就能在这里看到它"),
-                Filter::Pending if !self.store.todos().is_empty() => ("待办已全部完成", ""),
+                Filter::Pending if !self.store().todos().is_empty() => ("待办已全部完成", ""),
                 Filter::Important => ("还没有重要事项", "点击待办右侧的星标，或直接在这里添加"),
                 _ => ("还没有待办", ""),
             }
@@ -631,7 +813,9 @@ impl App {
         let title_area = rect(card.left, top - self.px(14), card.right, top + self.px(13));
         let icon_size = if compact { 0.60 } else { 1.0 };
         let icon_y = title_area.top as f32 - self.pxf(if compact { 28. } else { 54. });
-        self.empty_icon(c, cx, icon_y, self.pxf(icon_size), t);
+        if card.bottom - card.top >= self.px(156) {
+            self.empty_icon(c, cx, icon_y, self.pxf(icon_size), t);
+        }
         c.draw_text(
             title_area,
             title,
@@ -839,11 +1023,11 @@ impl App {
                 t.border,
                 0.85,
             );
-            if l.wide() || !self.store.can_undo() {
+            if l.wide() || !self.store().can_undo() {
                 self.paint_progress(c, l, t);
             }
         }
-        if self.store.can_undo() {
+        if self.store().can_undo() {
             let (bar, button) = l.undo();
             c.draw_round_rect(bar, self.pxf(9.), Some((t.toast_bg, 1.)), None);
             let text = rect(
@@ -886,8 +1070,8 @@ impl App {
     }
 
     unsafe fn paint_progress(&self, c: &mut Canvas, l: &Layout, t: Theme) {
-        let total = self.store.todos().len();
-        let done = self.store.completed_count();
+        let total = self.store().todos().len();
+        let done = self.store().completed_count();
         let percent = if total == 0 { 0 } else { done * 100 / total };
         let left = self.px(22);
         let right = if l.wide() {

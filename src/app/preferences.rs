@@ -9,10 +9,11 @@ pub(super) enum Setting {
     Edge(Edge),
     Delay(u32),
     AutoHide,
+    Cleanup,
     Back,
 }
 
-const ACTIONS: [Setting; 12] = [
+const ACTIONS: [Setting; 13] = [
     Setting::Dark,
     Setting::Startup,
     Setting::Hotkeys,
@@ -24,6 +25,7 @@ const ACTIONS: [Setting; 12] = [
     Setting::Delay(350),
     Setting::Delay(650),
     Setting::AutoHide,
+    Setting::Cleanup,
     Setting::Back,
 ];
 
@@ -45,13 +47,17 @@ impl Layout {
     }
 
     fn row_settings(&self, index: i32) -> RECT {
-        let available = self.height - self.px(128);
-        let start = self.px(if index < 3 { 66 } else { 80 });
+        let available = self.height - self.px(142);
+        let start = self.px(match index {
+            0..=2 => 66,
+            3..=5 => 80,
+            _ => 94,
+        });
         rect(
             self.margin,
-            start + available * index / 6,
+            start + available * index / 7,
             self.width - self.margin,
-            start + available * (index + 1) / 6,
+            start + available * (index + 1) / 7,
         )
     }
 
@@ -83,6 +89,16 @@ impl Layout {
                 3,
             ),
             Setting::AutoHide => self.row_settings(5),
+            Setting::Cleanup => {
+                let row = self.row_settings(6);
+                let y = (row.top + row.bottom) / 2;
+                rect(
+                    row.right - self.px(108),
+                    y - self.px(15),
+                    row.right - self.px(12),
+                    y + self.px(15),
+                )
+            }
             Setting::Back => rect(
                 self.width - self.margin - self.px(96),
                 self.px(16),
@@ -106,11 +122,29 @@ impl App {
             return;
         }
         self.autostart = enabled;
+        self.cleaned = None;
+        self.refresh_cleanup();
         self.setting_focus = None;
-        self.present(self.centered_rect(532, 500));
+        self.present(self.centered_rect(532, 568));
+    }
+
+    unsafe fn refresh_cleanup(&mut self) {
+        match self.store().image_files().cache_size() {
+            Ok(info) => self.cleanup = info,
+            Err(e) => {
+                self.cleanup = Cleanup {
+                    failed: 1,
+                    ..Default::default()
+                };
+                self.show_error("检查临时文件失败", &e);
+            }
+        }
     }
 
     fn enabled(&self, setting: Setting) -> bool {
+        if setting == Setting::Cleanup {
+            return self.cleanup.files > 0;
+        }
         self.settings.edge != Edge::Off || !matches!(setting, Setting::AutoHide | Setting::Delay(_))
     }
 
@@ -166,6 +200,16 @@ impl App {
                     }
                     Err(error) => self.show_error("自启动设置失败", &error),
                 }
+                return;
+            }
+            Setting::Cleanup => {
+                match self.store().image_files().clear_cache() {
+                    Ok(result) => self.cleaned = Some(result),
+                    Err(e) => self.show_error("清理临时文件失败", &e),
+                }
+                self.refresh_cleanup();
+                self.setting_focus = None;
+                self.invalidate();
                 return;
             }
             Setting::Dark => next.dark = !next.dark,
@@ -271,6 +315,22 @@ impl App {
             t.text,
             DT_LEFT,
         );
+        let cleanup = if self.cleanup.failed > 0 {
+            format!(
+                "{} 项无法检查，可清理 {} B",
+                self.cleanup.failed, self.cleanup.bytes
+            )
+        } else if let Some(done) = self.cleaned {
+            format!(
+                "已清理 {} 项，释放 {} B，失败 {} 项",
+                done.files, done.bytes, done.failed
+            )
+        } else {
+            format!(
+                "未完成的导入  {} 项，预计释放 {} B",
+                self.cleanup.files, self.cleanup.bytes
+            )
+        };
         let labels = [
             ("深色模式", "应用到清单、预览和快速添加窗口"),
             ("开机自启动", "登录 Windows 后静默启动到托盘"),
@@ -278,10 +338,11 @@ impl App {
             ("屏幕边缘唤醒", "从托盘滑出清单"),
             ("悬停时间", "鼠标停留多久后滑出"),
             ("自动收起", "鼠标移出侧边栏后收回，输入时保持展开"),
+            ("清理临时文件", cleanup.as_str()),
         ];
-        for first in [0, 3] {
+        for first in [0, 3, 6] {
             let group = RECT {
-                bottom: l.row_settings(first + 2).bottom,
+                bottom: l.row_settings((first + 2).min(6)).bottom,
                 ..l.row_settings(first)
             };
             c.draw_round_rect(
@@ -301,9 +362,10 @@ impl App {
             let right = match i {
                 3 => l.setting_rect(Setting::Edge(Edge::Off)).left - self.px(6),
                 4 => l.setting_rect(Setting::Delay(150)).left - self.px(6),
+                6 => r.right - self.px(115),
                 _ => r.right - self.px(72),
             };
-            let disabled = i >= 4 && self.settings.edge == Edge::Off;
+            let disabled = (4..=5).contains(&i) && self.settings.edge == Edge::Off;
             c.draw_text(
                 rect(x, y - self.px(22), right, y + self.px(1)),
                 name,
@@ -326,7 +388,7 @@ impl App {
             let enabled = self.enabled(action);
             let ring = focus.then_some((t.accent, 1., self.pxf(1.6)));
             match action {
-                Setting::Edge(_) | Setting::Delay(_) | Setting::Back => {
+                Setting::Edge(_) | Setting::Delay(_) | Setting::Cleanup | Setting::Back => {
                     let (text, active) = match action {
                         Setting::Edge(side) => (
                             ["关闭", "左侧", "右侧", "双侧"][side as usize],
@@ -340,6 +402,7 @@ impl App {
                             },
                             self.settings.delay_ms == ms,
                         ),
+                        Setting::Cleanup => ("立即清理", enabled),
                         _ => ("返回清单", true),
                     };
                     let gap = self.px(2);
@@ -421,7 +484,7 @@ impl App {
         }
         let footer = rect(
             l.margin,
-            l.row_settings(5).bottom,
+            l.row_settings(6).bottom,
             l.width - l.margin,
             l.height,
         );

@@ -71,6 +71,9 @@ mod tests {
             text: text.to_owned(),
             done,
             important,
+            created_at: None,
+            due: None,
+            images: Vec::new(),
         })
         .collect()
     }

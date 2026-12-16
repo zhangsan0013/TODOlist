@@ -126,6 +126,9 @@ impl App {
     }
 
     unsafe fn pointer_action(&mut self) -> Option<Pending> {
+        if self.modal {
+            return None;
+        }
         let mut p = POINT::default();
         if GetCursorPos(&mut p) == 0 {
             return None;
@@ -228,6 +231,7 @@ impl App {
         self.ensure_selected_visible();
         self.layout_children();
         slide(self.hwnd, side, false);
+        self.schedule_date_refresh();
         self.invalidate();
         self.watch_edge();
         self.on_pointer_input();

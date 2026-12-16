@@ -82,6 +82,54 @@ impl Layout {
         )
     }
 
+    pub fn details(&self) -> RECT {
+        let bar = self.composer();
+        rect(
+            bar.left,
+            bar.bottom + self.px(7),
+            bar.right,
+            bar.bottom + self.px(35),
+        )
+    }
+
+    pub fn due_button(&self) -> RECT {
+        let area = self.details();
+        RECT {
+            right: area.left + self.px(190),
+            ..area
+        }
+    }
+
+    pub fn image_button(&self) -> RECT {
+        let area = self.details();
+        RECT {
+            left: area.right - self.px(110),
+            ..area
+        }
+    }
+
+    pub fn image_badge(&self, row: RECT) -> RECT {
+        rect(
+            row.right - self.px(74),
+            row.top + self.px(32),
+            row.right - self.px(5),
+            row.bottom - self.px(1),
+        )
+    }
+
+    pub fn detail_line(&self, row: RECT, with_images: bool) -> RECT {
+        rect(
+            self.checkbox_right(row),
+            row.top + self.px(29),
+            if with_images {
+                self.image_badge(row).left - self.px(3)
+            } else {
+                row.right - self.px(8)
+            },
+            row.bottom - self.px(3),
+        )
+    }
+
     pub fn search(&self) -> RECT {
         if self.wide() {
             rect(
@@ -142,9 +190,9 @@ impl Layout {
             let available = self.width - self.margin * 2;
             rect(
                 self.margin + available * n / 4,
-                self.px(172),
+                self.px(202),
                 self.margin + available * (n + 1) / 4,
-                self.px(208),
+                self.px(238),
             )
         }
     }
@@ -190,8 +238,8 @@ impl Layout {
     pub fn card(&self) -> RECT {
         let (top, foot) = match self.mode {
             Mode::Preview => (52, 40),
-            _ if self.wide() => (182, 46),
-            _ => (216, 54),
+            _ if self.wide() => (208, 46),
+            _ => (246, 54),
         };
         rect(
             self.sidebar + self.margin - self.px(6),
@@ -202,7 +250,7 @@ impl Layout {
     }
 
     fn row_height(&self) -> i32 {
-        self.px(if self.mode == Mode::Preview { 42 } else { 50 })
+        self.px(if self.mode == Mode::Preview { 54 } else { 58 })
     }
 
     pub fn visible_rows(&self) -> usize {
@@ -225,9 +273,15 @@ impl Layout {
         row.left + self.px(if self.mode == Mode::Preview { 38 } else { 44 })
     }
 
-    pub fn row_actions(&self, row: RECT) -> (RECT, RECT, RECT) {
+    pub fn row_actions(&self, row: RECT, plain: bool) -> (RECT, RECT, RECT) {
         let step = self.px(if self.mode == Mode::Preview { 26 } else { 32 });
-        let top = (row.top + row.bottom - step) / 2;
+        let top = row.top
+            + (if plain {
+                row.bottom - row.top
+            } else {
+                self.px(32)
+            } - step)
+                / 2;
         let button = |n| {
             let right = row.right - self.px(6) - step * n;
             rect(right - step, top, right, top + step)
@@ -273,9 +327,9 @@ impl Layout {
         let button = |start, end| {
             rect(
                 right - self.px(start),
-                self.px(122),
+                self.px(152),
                 right - self.px(end),
-                self.px(158),
+                self.px(188),
             )
         };
         (button(190, 114), button(104, 0))
@@ -295,24 +349,29 @@ mod tests {
                 assert_eq!(l.wide(), w >= 704);
                 assert!(l.input(true).right - l.input(true).left >= px(190));
                 assert!(l.search().bottom < l.filter(0).top);
-                assert!(l.composer().bottom < l.card().top);
+                assert!(l.composer().bottom < l.details().top);
+                assert!(l.due_button().right < l.image_button().left);
+                assert!(l.details().bottom < l.card().top);
+                let first = l.row(0, true);
+                assert!(l.detail_line(first, true).right < l.image_badge(first).left);
                 if l.wide() {
                     assert!(l.filter(3).bottom < l.height - px(110));
                     assert!(l.filter(3).right < l.card().left);
                 } else {
                     assert!(l.filter(3).bottom < l.card().top);
+                    assert!(l.filter(0).top >= l.details().bottom);
                     assert!(l.undo().0.right <= l.theme().left);
                 }
                 assert!(l.theme().right < l.preview().left);
                 assert!(l.empty_button().bottom <= l.card().bottom);
                 assert!(l.row(l.visible_rows() - 1, true).bottom <= l.card().bottom);
                 let row = l.row(0, true);
-                assert!(l.row_actions(row).0.left > l.checkbox_right(row) + px(150));
+                assert!(l.row_actions(row, false).0.left > l.checkbox_right(row) + px(150));
             }
             let preview = Layout::new(px(340), px(300), dpi, Mode::Preview);
             assert!(preview.empty_button().bottom < preview.card().bottom);
-            let add = Layout::new(px(420), px(176), dpi, Mode::Add);
-            assert!(add.input(false).bottom < add.add_actions().0.top);
+            let add = Layout::new(px(420), px(206), dpi, Mode::Add);
+            assert!(add.details().bottom < add.add_actions().0.top);
             assert!(add.add_actions().1.bottom < add.height);
         }
     }

@@ -1,3 +1,4 @@
+mod dialogs;
 mod edge;
 mod landscape;
 mod layout;
@@ -7,10 +8,11 @@ mod preferences;
 use crate::canvas::{create_app_icon, Canvas, Color};
 use crate::list::{Filter, ListView};
 use crate::settings::{self, Edge, Settings};
-use crate::store::{data_directory, normalize_input, TodoStore};
+use crate::store::{data_directory, normalize_input, Cleanup, ImageRef, TodoStore};
 use crate::theme::{
     apply_dwm_theme, enable_dpi_awareness, window_dpi, Theme, DARK_THEME, LIGHT_THEME,
 };
+use crate::time::Due;
 use crate::wide;
 use crate::APP_NAME;
 use preferences::Setting;
@@ -79,6 +81,9 @@ enum HitTarget {
     RowEdit(u64),
     RowStar(u64),
     InlineSubmit,
+    SetDeadline,
+    Images,
+    PreviewImages(u64),
     FilterTab(Filter),
     RowCheckbox(u64),
     RowDelete(u64),
@@ -101,7 +106,8 @@ impl HitTarget {
 
     fn row_id(self) -> Option<u64> {
         match self {
-            HitTarget::RowEdit(id)
+            HitTarget::PreviewImages(id)
+            | HitTarget::RowEdit(id)
             | HitTarget::RowStar(id)
             | HitTarget::RowCheckbox(id)
             | HitTarget::RowDelete(id)
@@ -144,7 +150,11 @@ pub fn run() -> Result<(), String> {
         };
 
         let settings = Settings::load()?;
-        let store = TodoStore::load(data_directory()?)?;
+        let store = if startup {
+            None
+        } else {
+            Some(TodoStore::load(data_directory()?)?)
+        };
         let class_name = wide(if isolated {
             "TODOList.NativeWindow.Preview"
         } else {
@@ -234,6 +244,21 @@ pub fn run() -> Result<(), String> {
     }
 }
 
+#[derive(Default, Clone)]
+struct Details {
+    due: Option<Due>,
+    images: Vec<ImageRef>,
+}
+
+impl Details {
+    fn ids(&self) -> Vec<String> {
+        self.images
+            .iter()
+            .map(|image| image.id().to_owned())
+            .collect()
+    }
+}
+
 struct App {
     hwnd: HWND,
     edit: HWND,
@@ -241,8 +266,14 @@ struct App {
     quick: HWND,
     editing_id: Option<u64>,
     draft: String,
+    details: Details,
+    draft_details: Details,
+    quick_details: Details,
+    cleanup: Cleanup,
+    cleaned: Option<Cleanup>,
+    modal: bool,
     view: ListView,
-    store: TodoStore,
+    store: Option<TodoStore>,
     mode: Mode,
     filter: Filter,
     settings: Settings,
@@ -283,7 +314,7 @@ struct App {
 
 impl App {
     fn new(
-        store: TodoStore,
+        store: Option<TodoStore>,
         settings: Settings,
         icon: HICON,
         owns_icon: bool,
@@ -297,6 +328,12 @@ impl App {
             quick: null_mut(),
             editing_id: None,
             draft: String::new(),
+            details: Details::default(),
+            draft_details: Details::default(),
+            quick_details: Details::default(),
+            cleanup: Cleanup::default(),
+            cleaned: None,
+            modal: false,
             view: ListView::default(),
             store,
             mode: Mode::List,
@@ -336,6 +373,10 @@ impl App {
             startup_error: None,
             hotkey_failures: Vec::new(),
         }
+    }
+
+    fn store(&self) -> &TodoStore {
+        self.store.as_ref().expect("打开窗口前须加载清单")
     }
 
     fn theme(&self) -> Theme {
@@ -588,6 +629,18 @@ impl App {
                 }
                 if message.message == WM_KEYDOWN {
                     let key = message.wParam as u16;
+                    if matches!(self.mode, Mode::List | Mode::Add)
+                        && GetKeyState(VK_CONTROL as i32) < 0
+                    {
+                        if key == b'D' as u16 {
+                            self.edit_due();
+                            continue;
+                        }
+                        if key == b'I' as u16 {
+                            self.edit_images(None);
+                            continue;
+                        }
+                    }
                     if key == VK_OEM_COMMA && GetKeyState(VK_CONTROL as i32) < 0 {
                         self.show_settings();
                         continue;
@@ -642,6 +695,9 @@ impl App {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if self.modal && matches!(message, WM_HOTKEY | WM_TRAY | WM_WAKE_EXISTING | WM_CLOSE) {
+            return 0;
+        }
         if message == self.taskbar_message && !self.isolated && self.taskbar_message != 0 {
             self.tray_added = false;
             self.add_tray_icon();
@@ -667,9 +723,7 @@ impl App {
             }
             WM_TIMER if wparam == DATE_TIMER => {
                 self.schedule_date_refresh();
-                let l = self.layout();
-                let date = layout::rect(l.sidebar, 0, l.width, self.px(100));
-                InvalidateRect(hwnd, &date, 0);
+                self.invalidate();
                 0
             }
             WM_TIMER if wparam == edge::PANEL_TIMER => {
@@ -686,7 +740,9 @@ impl App {
             }
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
                 self.panel.reset_monitor();
-                if self.panel.open() {
+                self.schedule_date_refresh();
+                self.invalidate();
+                if self.panel.open() && !self.modal {
                     self.hide_window();
                 }
                 DefWindowProcW(hwnd, message, wparam, lparam)
@@ -741,8 +797,8 @@ impl App {
                 let (client_width, client_height) = match self.mode {
                     Mode::List => (420, 430),
                     Mode::Preview => (340, 300),
-                    Mode::Add => (420, 176),
-                    Mode::Settings => (460, 432),
+                    Mode::Add => (420, 206),
+                    Mode::Settings => (460, 506),
                 };
                 let (width, height) = self.window_size_for_client(client_width, client_height);
                 info.ptMinTrackSize.x = width;
@@ -919,7 +975,7 @@ impl App {
             if self.panel.open() && code == EN_KILLFOCUS {
                 self.on_pointer_input();
             }
-            if code == EN_KILLFOCUS && control_id != QUICK_ID {
+            if !self.modal && code == EN_KILLFOCUS && control_id != QUICK_ID {
                 let input = if control_id == SEARCH_ID {
                     self.search
                 } else {
@@ -1014,11 +1070,28 @@ impl App {
             self.hide_panel_or_window();
             self.view = ListView::default();
             self.release_idle_ui();
+            // 撤销、活动导入和编辑都需要保留原有附件引用。
+            if self.edit.is_null()
+                && self.details.images.is_empty()
+                && self.quick_details.images.is_empty()
+                && self.store.as_ref().is_some_and(|store| !store.can_undo())
+            {
+                self.store = None;
+            }
             self.watch_edge();
         }
     }
 
     unsafe fn change_mode(&mut self, mode: Mode) -> bool {
+        if self.store.is_none() {
+            match data_directory().and_then(TodoStore::load) {
+                Ok(store) => self.store = Some(store),
+                Err(error) => {
+                    self.show_error("无法打开清单", &error);
+                    return false;
+                }
+            }
+        }
         if self.edit.is_null() {
             if let Err(error) = self.init_ui() {
                 self.show_error("无法打开界面", &error);
@@ -1053,14 +1126,21 @@ impl App {
 
     unsafe fn schedule_date_refresh(&self) {
         KillTimer(self.hwnd, DATE_TIMER);
-        if self.mode != Mode::List || !is_visible(self.hwnd) || self.panel.open() {
+        if !matches!(self.mode, Mode::List | Mode::Preview) || !is_visible(self.hwnd) {
             return;
         }
-        let mut now = zeroed();
-        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut now);
-        let elapsed =
-            (u32::from(now.wHour) * 60 + u32::from(now.wMinute)) * 60 + u32::from(now.wSecond);
-        SetTimer(self.hwnd, DATE_TIMER, (86400 - elapsed) * 1000, None);
+        let due = self
+            .store()
+            .todos()
+            .iter()
+            .filter(|t| !t.done)
+            .filter_map(|t| t.due);
+        SetTimer(
+            self.hwnd,
+            DATE_TIMER,
+            crate::time::next_refresh_ms(due),
+            None,
+        );
     }
 
     unsafe fn show_list(&mut self, preview: bool) {
@@ -1087,7 +1167,7 @@ impl App {
         if !self.change_mode(Mode::Add) {
             return;
         }
-        self.present(self.centered_rect(520, 176));
+        self.present(self.centered_rect(520, 206));
         SendMessageW(self.quick, EM_SETSEL, 0, -1);
     }
 
@@ -1147,14 +1227,34 @@ impl App {
             self.reveal(id);
         }
         if self.editing_id != Some(id) {
+            let todo = self
+                .store()
+                .todos()
+                .iter()
+                .find(|todo| todo.id == id)
+                .unwrap();
+            let images = match self.hold_images(&todo.images) {
+                Ok(images) => images,
+                Err(e) => {
+                    self.show_error("读取图片失败", &e);
+                    return;
+                }
+            };
+            let details = Details {
+                due: todo.due,
+                images,
+            };
             if let Some(previous) = self.editing_id {
                 let current = self
-                    .store
+                    .store()
                     .todos()
                     .iter()
                     .find(|todo| todo.id == previous)
                     .unwrap();
-                if window_text(self.edit) != current.text {
+                if window_text(self.edit) != current.text
+                    || self.details.due != current.due
+                    || self.details.ids() != current.images
+                {
                     let answer = MessageBoxW(
                         self.hwnd,
                         wide("当前待办有未保存的修改。放弃修改并编辑另一条待办？").as_ptr(),
@@ -1168,16 +1268,19 @@ impl App {
                 }
             } else {
                 self.draft = window_text(self.edit);
+                self.draft_details = std::mem::take(&mut self.details);
             }
             let todo = self
-                .store
+                .store()
                 .todos()
                 .iter()
                 .find(|todo| todo.id == id)
                 .unwrap();
+            let text = wide(&todo.text);
+            self.details = details;
             self.editing_id = Some(id);
             self.selected_id = Some(id);
-            SetWindowTextW(self.edit, wide(&todo.text).as_ptr());
+            SetWindowTextW(self.edit, text.as_ptr());
             self.layout_children();
         }
         self.focus_inline_edit();
@@ -1189,6 +1292,7 @@ impl App {
         if self.editing_id.take().is_some() {
             SetWindowTextW(self.edit, wide(&self.draft).as_ptr());
             self.draft.clear();
+            self.details = std::mem::take(&mut self.draft_details);
             self.layout_children();
         }
         SetFocus(self.hwnd);
@@ -1205,7 +1309,12 @@ impl App {
         };
         if !quick {
             if let Some(id) = self.editing_id {
-                if let Err(error) = self.store.edit(id, text) {
+                if let Err(error) = self.store.as_mut().unwrap().edit(
+                    id,
+                    text,
+                    self.details.due,
+                    self.details.ids(),
+                ) {
                     self.show_error("编辑失败", &error);
                     return;
                 }
@@ -1217,8 +1326,19 @@ impl App {
             }
         }
         let important = !quick && self.filter == Filter::Important;
-        match self.store.add(text, important) {
+        let details = if quick {
+            &mut self.quick_details
+        } else {
+            &mut self.details
+        };
+        match self
+            .store
+            .as_mut()
+            .unwrap()
+            .add(text, important, details.due, details.ids())
+        {
             Ok(id) => {
+                *details = Details::default();
                 SetWindowTextW(input, null());
                 self.reveal(id);
                 if quick {
@@ -1232,20 +1352,22 @@ impl App {
     }
 
     unsafe fn cancel_add(&mut self) {
+        self.quick_details = Details::default();
         SetWindowTextW(self.quick, null());
         self.hide_window();
     }
 
     fn refresh_view(&mut self) {
         self.view = if self.mode == Mode::Preview {
-            ListView::new(self.store.todos(), Filter::All, "")
+            ListView::new(self.store().todos(), Filter::All, "")
         } else {
             let query = unsafe { window_text(self.search) };
-            ListView::new(self.store.todos(), self.filter, &query)
+            ListView::new(self.store().todos(), self.filter, &query)
         };
         self.hovered = HitTarget::None;
         self.clamp_scroll();
         unsafe {
+            self.schedule_date_refresh();
             self.invalidate();
         }
     }
@@ -1261,14 +1383,14 @@ impl App {
         self.view
             .indices
             .get(position)
-            .map(|&index| self.store.todos()[index].id)
+            .map(|&index| self.store().todos()[index].id)
     }
 
     fn position(&self, id: u64) -> Option<usize> {
         self.view
             .indices
             .iter()
-            .position(|&i| self.store.todos()[i].id == id)
+            .position(|&i| self.store().todos()[i].id == id)
     }
 
     fn reveal(&mut self, id: u64) {
@@ -1332,7 +1454,7 @@ impl App {
 
     fn toggle_id(&mut self, id: u64) {
         let position = self.position(id).unwrap();
-        match self.store.toggle(id) {
+        match self.store.as_mut().unwrap().toggle(id) {
             Ok(()) => {
                 self.refresh_view();
                 self.select_nearest(position);
@@ -1349,7 +1471,7 @@ impl App {
 
     fn star_id(&mut self, id: u64) {
         let position = self.position(id).unwrap();
-        match self.store.toggle_important(id) {
+        match self.store.as_mut().unwrap().toggle_important(id) {
             Ok(()) => {
                 self.refresh_view();
                 self.select_nearest(self.position(id).unwrap_or(position));
@@ -1360,7 +1482,7 @@ impl App {
 
     fn delete_id(&mut self, id: u64) {
         let position = self.position(id).unwrap();
-        match self.store.remove(id) {
+        match self.store.as_mut().unwrap().remove(id) {
             Ok(()) => {
                 self.refresh_view();
                 if self.editing_id == Some(id) {
@@ -1381,7 +1503,7 @@ impl App {
     }
 
     fn undo_delete(&mut self) {
-        match self.store.undo_remove() {
+        match self.store.as_mut().unwrap().undo_remove() {
             Ok(Some(id)) => self.reveal(id),
             Ok(None) => {}
             Err(error) => unsafe { self.show_error("撤销失败", &error) },
@@ -1444,6 +1566,14 @@ impl App {
     fn hit_test(&self, x: i32, y: i32) -> HitTarget {
         let l = self.layout();
         let hit = |rect| pt_in_rect(rect, x, y);
+        if matches!(self.mode, Mode::List | Mode::Add) {
+            if hit(l.due_button()) {
+                return HitTarget::SetDeadline;
+            }
+            if hit(l.image_button()) {
+                return HitTarget::Images;
+            }
+        }
         if self.mode == Mode::Settings {
             return self.settings_hit(&l, x, y);
         }
@@ -1498,7 +1628,7 @@ impl App {
                 }
             }
         }
-        if self.store.can_undo() && hit(l.undo().1) {
+        if self.store().can_undo() && hit(l.undo().1) {
             return HitTarget::UndoBtn;
         }
         let card = l.card();
@@ -1527,10 +1657,16 @@ impl App {
             if !hit(row) {
                 continue;
             }
-            let Some(id) = self.id_at(self.scroll_row + offset) else {
+            let Some(&index) = self.view.indices.get(self.scroll_row + offset) else {
                 break;
             };
-            let (edit, delete, star) = l.row_actions(row);
+            let todo = &self.store().todos()[index];
+            let id = todo.id;
+            if !todo.images.is_empty() && hit(l.image_badge(row)) {
+                return HitTarget::PreviewImages(id);
+            }
+            let plain = todo.plain();
+            let (edit, delete, star) = l.row_actions(row, plain);
             if x < l.checkbox_right(row) {
                 return HitTarget::RowCheckbox(id);
             }
@@ -1614,7 +1750,7 @@ impl App {
                     .iter()
                     .skip(self.scroll_row)
                     .take(visible)
-                    .position(|&i| self.store.todos()[i].id == id)
+                    .position(|&i| self.store().todos()[i].id == id)
                 else {
                     continue;
                 };
@@ -1624,6 +1760,8 @@ impl App {
             } else {
                 match hit {
                     HitTarget::None | HitTarget::InlineBar | HitTarget::Search => continue,
+                    HitTarget::SetDeadline => l.due_button(),
+                    HitTarget::Images => l.image_button(),
                     HitTarget::InlineSubmit => l.submit(),
                     HitTarget::CancelEdit => l.cancel_edit(),
                     HitTarget::ClearSearch => l.clear_search(),
@@ -1734,6 +1872,9 @@ impl App {
         }
 
         match target {
+            HitTarget::SetDeadline => self.edit_due(),
+            HitTarget::Images => self.edit_images(None),
+            HitTarget::PreviewImages(id) => self.edit_images(Some(id)),
             HitTarget::ThemeToggle => self.toggle_theme(),
             HitTarget::Settings => self.show_settings(),
             HitTarget::Setting(setting) => self.apply_setting(setting),

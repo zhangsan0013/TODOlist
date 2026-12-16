@@ -6,12 +6,16 @@ AdminExecuteSequence	Condition	Y					Condition		Action filter
 AdminExecuteSequence	Sequence	Y	-4	32767					Action order
 AppSearch	Property	N					Identifier		Search result property
 AppSearch	Signature_	N			Signature;RegLocator;IniLocator;DrLocator;CompLocator	1	Identifier		Search locator
+Binary	Name	N					Identifier		Embedded action name
+Binary	Data	N					Binary		Embedded executable
 Component	Component	N					Identifier		Component identifier
 Component	ComponentId	Y					Guid		Component GUID
 Component	Directory_	N			Directory	1	Identifier		Target directory
 Component	Attributes	N							Component flags
 Component	Condition	Y					Condition		Component filter
 Component	KeyPath	Y			File;Registry;ODBCDataSource	1	Identifier		Component detection resource
+CreateFolder	Directory_	N			Directory	1	Identifier		Folder property
+CreateFolder	Component_	N			Component	1	Identifier		Owning component
 CustomAction	Action	N					Identifier		Custom action name
 CustomAction	Type	N	1	32767					Action type and flags
 CustomAction	Source	Y					CustomSource		Action source
@@ -39,9 +43,20 @@ File	Attributes	Y	0	32767					File flags
 File	Sequence	N	1	2147483647					Media sequence
 Icon	Name	N					Identifier		Icon identifier
 Icon	Data	N					Binary		Icon image
+IniFile	IniFile	N					Identifier		INI entry identifier
+IniFile	FileName	N					Filename		File name
+IniFile	DirProperty	Y					Identifier		Parent directory
+IniFile	Section	N					Formatted		Section name
+IniFile	Key	N					Formatted		Key name
+IniFile	Value	N					Formatted		Key value
+IniFile	Action	N						0;1;3	Write mode
+IniFile	Component_	N			Component	1	Identifier		Owning component
 InstallExecuteSequence	Action	N					Identifier		Installation action
 InstallExecuteSequence	Condition	Y					Condition		Action filter
 InstallExecuteSequence	Sequence	Y	-4	32767					Action order
+InstallUISequence	Action	N					Identifier		Installation UI action
+InstallUISequence	Condition	Y					Condition		Action filter
+InstallUISequence	Sequence	Y	-4	32767					Action order
 LaunchCondition	Condition	N					Condition		Required condition
 LaunchCondition	Description	N					Formatted		Failure message
 Media	DiskId	N	1	32767					Media identifier

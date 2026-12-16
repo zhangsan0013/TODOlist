@@ -1,0 +1,16 @@
+#pragma code_page(65001)
+
+1 DIALOGEX 0, 0, 334, 178
+STYLE 0x80C808C0
+CAPTION "安装 TODOList"
+FONT 9, "Microsoft YaHei UI"
+BEGIN
+    LTEXT "程序安装目录(&P)", -1, 12, 11, 300, 12
+    EDITTEXT 101, 12, 26, 252, 16, 0x0080
+    PUSHBUTTON "浏览(&B)...", 102, 270, 26, 52, 16
+    LTEXT "当前用户的数据目录", -1, 12, 55, 300, 12
+    EDITTEXT 103, 12, 70, 310, 34, 0x0804
+    LTEXT "", 104, 12, 110, 310, 24
+    DEFPUSHBUTTON "安装(&I)", 1, 210, 148, 53, 18
+    PUSHBUTTON "取消", 2, 269, 148, 53, 18
+END

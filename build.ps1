@@ -38,9 +38,11 @@ try {
     }
     foreach ($arch in $targets.Keys) {
         $target = $targets[$arch]
-        cargo rustc --release --target $target -- -C "link-arg=$resource"
+        # x64 侧栏开合的 CPU 实测优先，x86 维持体积优化。
+        $options = if ($arch -eq 'x64') { @('--config','profile.release.opt-level=2') } else { @() }
+        cargo rustc @options --release --target $target -- -C "link-arg=$resource"
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        & .\installer\build-msi.ps1 -Arch $arch -Exe "target\$target\release\todolist.exe" -Version $version -Output $output
+        & .\installer\build-msi.ps1 -Arch $arch -Exe "target\$target\release\todolist.exe" -Version $version -Output $output -ResourceCompiler $rc
     }
     foreach ($arch in $targets.Keys) {
         Copy-Item -LiteralPath "target\$($targets[$arch])\release\todolist.exe" -Destination "$output\TODOList-$arch.exe" -Force

@@ -128,7 +128,7 @@ impl Settings {
             )?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&temporary, &path)
+            crate::store::replace_file(&temporary, &path)
         })();
         if let Err(error) = result {
             let _ = fs::remove_file(&temporary);

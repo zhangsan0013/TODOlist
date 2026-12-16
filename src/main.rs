@@ -2,10 +2,13 @@
 
 mod app;
 mod canvas;
+mod image;
 mod list;
+mod paths;
 mod settings;
 mod store;
 mod theme;
+mod time;
 
 use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
